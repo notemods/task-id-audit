@@ -1,5 +1,5 @@
-import { PluginSettingTab, type SettingDefinitionItem } from 'obsidian';
-import { sponsorsSettingItems } from './license/github-obsidian';
+import { PluginSettingTab, type SettingDefinitionItem, type Setting } from 'obsidian';
+import { sponsorsSettingItems, proNoticeKind, renderProValueCard } from './license/github-obsidian';
 import { PRO_UI } from './pro';
 import type TaskIdAuditPlugin from './main';
 import { helloSettingItems } from './hello/settings';
@@ -25,7 +25,7 @@ export class TaskIdAuditSettingTab extends PluginSettingTab {
  productSettingDefinitions(): SettingDefinitionItem[] {
   return [
    { name: 'Read-only audit', desc: 'Run Task ID Audit: Open audit from the command palette. The folder filter changes the report. Targets come from the vault.' },
-   ...(this.plugin.pro ? sponsorsSettingItems(this.plugin.pro, PRO_UI) : []),
+   { name: 'Pro catalog value', visible: () => !this.plugin.pro || proNoticeKind(this.plugin.pro) === 'pitch', render: (setting: Setting) => { setting.settingEl.empty(); renderProValueCard(setting.settingEl, { pluginId: 'task-id-audit', surface: 'settings', detail: PRO_UI.proSummary }); } }, ...(this.plugin.pro ? sponsorsSettingItems(this.plugin.pro, PRO_UI) : []),
   ];
  }
 }
