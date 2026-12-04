@@ -11,16 +11,26 @@ const LABELS: Record<Issue['kind'], string> = { duplicate: 'Duplicate ID', missi
 /** A control name with the Pro mark, the same as in the README and What's new. */
 function proLabel(text: string): string { return `${text} (Pro)`; }
 export function reportText(report: Report): string {
- const lines = [report.complete ? 'Complete audit' : 'Incomplete audit', `Folder: ${report.folder || '(vault)'}`, `${report.files} files indexed; ${report.tasks} tasks; ${report.issues.length} groups`, ''];
- for (const issue of report.issues) lines.push(`${LABELS[issue.kind]}: ${issue.ids.join(', ')}`, ...issue.sources.map((s) => `  ${s.path}:${s.line}`));
- for (const s of report.skipped) lines.push(`Skipped ${s.path}:${s.line}: ${s.reason}`);
+ if (!report || typeof report !== 'object') return '';
+ const issues = Array.isArray(report.issues) ? report.issues : [];
+ const skipped = Array.isArray(report.skipped) ? report.skipped : [];
+ const files = typeof report.files === 'number' && Number.isFinite(report.files) ? report.files : 0;
+ const tasks = typeof report.tasks === 'number' && Number.isFinite(report.tasks) ? report.tasks : 0;
+ const folder = typeof report.folder === 'string' && report.folder ? report.folder : '(vault)';
+ const lines = [report.complete ? 'Complete audit' : 'Incomplete audit', `Folder: ${folder}`, `${files} files indexed; ${tasks} tasks; ${issues.length} groups`, ''];
+ for (const issue of issues) {
+  const ids = Array.isArray(issue.ids) ? issue.ids.join(', ') : '';
+  const sources = Array.isArray(issue.sources) ? issue.sources : [];
+  lines.push(`${LABELS[issue.kind] ?? issue.kind}: ${ids}`, ...sources.map((s) => `  ${s.path}:${s.line}`));
+ }
+ for (const s of skipped) lines.push(`Skipped ${s.path}:${s.line}: ${s.reason}`);
  return lines.join('\n');
 }
 export default class TaskIdAuditPlugin extends Plugin {
  settings: TaskIdAuditSettings = { ...DEFAULT_SETTINGS };
  pro: SponsorsManager | null = null;
  modal: AuditModal | null = null;
- private timer: number | undefined;
+ private timer: number | undefined = undefined;
  private unloaded = false;
  private snapshots = new Set<Modal>();
  async onload(): Promise<void> {
@@ -43,13 +53,25 @@ export default class TaskIdAuditPlugin extends Plugin {
    this.registerInterval(window.setInterval(() => void pro.refresh(), 6 * 60 * 60 * 1000));
   });
  }
- private changed(file: { path: string }): void { if (file.path.endsWith('.md') || !(file instanceof TFile)) this.schedule(); }
+ private changed(file: { path: string }): void { if (file && typeof file.path === 'string' && (file.path.endsWith('.md') || !(file instanceof TFile))) this.schedule(); }
  private schedule(): void {
   if (!isPro() || !this.modal?.live) return;
   window.clearTimeout(this.timer);
   this.timer = window.setTimeout(() => { if (isPro() && this.modal?.live) void this.modal.refresh(); }, 500);
  }
- onunload(): void { this.unloaded = true; this.modal?.close(); for (const modal of this.snapshots) modal.close(); this.snapshots.clear(); resetPro(); }
+ onunload(): void {
+  this.unloaded = true;
+  window.clearTimeout(this.timer);
+  this.timer = undefined;
+  try { this.modal?.close(); } catch { /* ignore modal close error on unload */ }
+  this.modal = null;
+  for (const modal of [...this.snapshots]) {
+   try { modal.close(); } catch { /* ignore snapshot close error on unload */ }
+  }
+  this.snapshots.clear();
+  this.pro = null;
+  resetPro();
+ }
  openSnapshot(name: string, text: string): void {
   if (!isPro()) return;
   const modal = new Modal(this.app); modal.setTitle(name);
@@ -85,27 +107,30 @@ export default class TaskIdAuditPlugin extends Plugin {
   return audit(notes, folder, omitted);
  }
  async openSource(source: Source): Promise<void> {
+  if (!source || typeof source.path !== 'string' || !source.path) return;
   const file = this.app.vault.getFileByPath(source.path);
   if (!file) { new Notice('The source file is no longer present. Run the audit again.'); return; }
   const leaf = this.app.workspace.getLeaf(false);
   await leaf.openFile(file, { state: { mode: 'source' } });
   if (leaf.view instanceof MarkdownView) {
-   const pos = { line: Math.max(0, source.line - 1), ch: 0 };
+   const line = typeof source.line === 'number' && Number.isFinite(source.line) ? Math.max(0, Math.floor(source.line) - 1) : 0;
+   const pos = { line, ch: 0 };
    leaf.view.editor.setCursor(pos); leaf.view.editor.scrollIntoView({ from: pos, to: pos }, true);
   }
  }
  async saveProfile(name: string, folder: string): Promise<boolean> {
-  if (!isPro()) return false;
+  if (!isPro() || typeof name !== 'string') return false;
   name = name.trim().slice(0, 80); if (!name) return false;
   const profiles = this.settings.profiles.filter((p) => p.name !== name);
   if (profiles.length >= 20) { new Notice('The profile limit is 20. Replace a named profile.'); return false; }
   this.settings.profiles = [...profiles, { name, folder: folderPath(folder) }]; await this.saveSettings(); return true;
  }
  async saveReport(name: string, report: Report): Promise<boolean> {
-  if (!isPro()) return false;
+  if (!isPro() || !report || typeof report !== 'object') return false;
   const text = reportText(report);
   if (text.length > 100000) { new Notice('This report is too large to save. Use a folder filter.'); return false; }
-  this.settings.reports = [{ name: name.trim().slice(0, 80) || 'Audit report', text }, ...this.settings.reports].slice(0, 5);
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+  this.settings.reports = [{ name: cleanName || 'Audit report', text }, ...this.settings.reports].slice(0, 5);
   await this.saveSettings(); return true;
  }
 }
@@ -181,8 +206,17 @@ export class AuditModal extends Modal {
   }
   if (report.skipped.length) {
    new Setting(el).setName(`Skipped input (${report.skipped.length})`).setHeading();
-   for (const skip of report.skipped) el.createEl('p', { text: `${skip.path}:${skip.line} — ${skip.reason}` });
+   for (const skip of report.skipped) el.createEl('p', { text: `${skip.path}:${skip.line}: ${skip.reason}` });
   }
  }
- onClose(): void { this.generation++; this.live = false; this.contentEl.empty(); if (this.plugin.modal === this) this.plugin.modal = null; }
+ onClose(): void {
+  this.generation++;
+  this.live = false;
+  this.report = null;
+  this.results = null;
+  this.proControls = null;
+  this.notice = null;
+  this.contentEl.empty();
+  if (this.plugin.modal === this) this.plugin.modal = null;
+ }
 }

@@ -6,8 +6,17 @@ export interface Skipped extends Source { reason: string }
 export interface Report { folder: string; files: number; tasks: number; complete: boolean; issues: Issue[]; skipped: Skipped[] }
 export const LIMITS = { files: 10000, chars: 20000000, fileChars: 2000000, tasks: 50000 };
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
-export function folderPath(value: string): string { return value.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/|\/$/g, ''); }
-export function inFolder(path: string, folder: string): boolean { return !folder || path.startsWith(folder + '/'); }
+export function folderPath(value: string): string {
+ if (typeof value !== 'string') return '';
+ return value.replace(/^\uFEFF/, '').trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/|\/$/g, '');
+}
+export function inFolder(path: string, folder: string): boolean {
+ if (typeof path !== 'string') return false;
+ const cleanFolder = folderPath(folder);
+ if (!cleanFolder) return true;
+ const cleanPath = path.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\//, '');
+ return cleanPath.startsWith(cleanFolder + '/');
+}
 const hasField = (s: string): boolean => /🆔|⛔|\[(?:id|dependsOn)::/i.test(s);
 function escaped(line: string, start: number): boolean {
  let slashes = 0;
@@ -57,9 +66,11 @@ const indent = (line: string): number => (line.match(/^[ \t]*/)?.[0] ?? '').repl
 /** Read ordinary checkbox task lines. Preserve the physical source line. */
 export function parseNote(note: Note): { tasks: Task[]; skipped: Skipped[] } {
  const tasks: Task[] = [], skipped: Skipped[] = [];
+ if (!note || typeof note !== 'object' || typeof note.text !== 'string') return { tasks, skipped };
+ const notePath = typeof note.path === 'string' ? note.path.replace(/\\/g, '/') : '';
  let front = false, fence = '', fenceLength = 0, fenceQuoteDepth = 0, fenceIndent = 0;
  const state = { comment: false, code: '' };
- const lines = note.text.replace(/^\uFEFF/, '').split(/\r?\n/);
+ const lines = note.text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
  for (let i = 0; i < lines.length; i++) {
   let s = lines[i]!;
   if (i === 0 && s.trim() === '---') { front = true; continue; }
@@ -83,7 +94,7 @@ export function parseNote(note: Note): { tasks: Task[]; skipped: Skipped[] } {
   });
   const open = !state.code ? fenceStart(s) : null;
   if (open) { fence = open[1]![0]!; fenceLength = open[1]!.length; fenceQuoteDepth = quoteDepth(s); fenceIndent = listFenceIndent(s); continue; }
-  const source = { path: note.path, line: i + 1 };
+  const source = { path: notePath, line: i + 1 };
   const task = s.match(/^\s*(?:[-+*]|\d+[.)])\s+\[[^\]\r\n]\]\s+(.*)$/);
   if (!task) { if (hasField(s)) skipped.push({ ...source, reason: 'Unsupported task form or field outside a task' }); continue; }
   const body = task[1]!;
@@ -109,6 +120,7 @@ export function parseNote(note: Note): { tasks: Task[]; skipped: Skipped[] } {
 
 /** Iterative Kosaraju search avoids a call stack limit on long dependency chains. */
 export function cycleGroups(graph: Map<string, string[]>): string[][] {
+ if (!(graph instanceof Map)) return [];
  const seen = new Set<string>(), order: string[] = [];
  for (const root of graph.keys()) {
   if (seen.has(root)) continue;
@@ -118,12 +130,13 @@ export function cycleGroups(graph: Map<string, string[]>): string[][] {
    if (done) { order.push(node); continue; }
    if (seen.has(node)) continue;
    seen.add(node); stack.push([node, true]);
-   for (const target of graph.get(node) ?? []) if (!seen.has(target)) stack.push([target, false]);
+   const targets = graph.get(node);
+   if (Array.isArray(targets)) for (const target of targets) if (!seen.has(target)) stack.push([target, false]);
   }
  }
  const reverse = new Map<string, string[]>();
  for (const node of graph.keys()) reverse.set(node, []);
- for (const [node, targets] of graph) for (const target of targets) reverse.get(target)?.push(node);
+ for (const [node, targets] of graph) if (Array.isArray(targets)) for (const target of targets) reverse.get(target)?.push(node);
  seen.clear(); const groups: string[][] = [];
  for (const root of order.reverse()) {
   if (seen.has(root)) continue;
@@ -137,16 +150,29 @@ export function cycleGroups(graph: Map<string, string[]>): string[][] {
  return groups.sort((a, b) => compare(a.join(','), b.join(',')));
 }
 
+const limitValue = (value: unknown, fallback: number): number =>
+ typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+
 export function audit(notes: Note[], folder = '', omitted: Skipped[] = [], limits = LIMITS): Report {
  folder = folderPath(folder);
- const tasks: Task[] = [], skipped = [...omitted]; let chars = 0, files = 0;
- for (const note of [...notes].sort((a, b) => compare(a.path, b.path))) {
-  if (files >= limits.files || note.text.length > limits.fileChars || chars + note.text.length > limits.chars) { skipped.push({ path: note.path, line: 1, reason: 'Scan size limit' }); continue; }
+ const safeLimits = {
+  files: limitValue(limits?.files, LIMITS.files),
+  chars: limitValue(limits?.chars, LIMITS.chars),
+  fileChars: limitValue(limits?.fileChars, LIMITS.fileChars),
+  tasks: limitValue(limits?.tasks, LIMITS.tasks),
+ };
+ const safeNotes = Array.isArray(notes)
+  ? notes.filter((n): n is Note => Boolean(n && typeof n === 'object' && typeof n.path === 'string' && typeof n.text === 'string'))
+  : [];
+ const tasks: Task[] = [], skipped = Array.isArray(omitted) ? [...omitted] : []; let chars = 0, files = 0;
+ for (const note of [...safeNotes].sort((a, b) => compare(a.path, b.path))) {
+  const notePath = note.path.replace(/\\/g, '/');
+  if (files >= safeLimits.files || note.text.length > safeLimits.fileChars || chars + note.text.length > safeLimits.chars) { skipped.push({ path: notePath, line: 1, reason: 'Scan size limit' }); continue; }
   files++; chars += note.text.length;
   const parsed = parseNote(note); for (const item of parsed.skipped) skipped.push(item);
-  const available = Math.max(0, limits.tasks - tasks.length);
+  const available = Math.max(0, safeLimits.tasks - tasks.length);
   for (const task of parsed.tasks.slice(0, available)) tasks.push(task);
-  if (parsed.tasks.length > available) skipped.push({ path: note.path, line: 1, reason: 'Task count limit' });
+  if (parsed.tasks.length > available) skipped.push({ path: notePath, line: 1, reason: 'Task count limit' });
  }
  const complete = skipped.length === 0, issues: Issue[] = [];
  const index = new Map<string, Task[]>();

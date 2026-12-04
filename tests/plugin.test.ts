@@ -22,4 +22,31 @@ describe('plugin and Pro', () => {
  });
  it('reads notes without modifying them', async () => { const p = make(); const before = await p.app.vault.cachedRead(p.app.vault.getMarkdownFiles()[0]!); expect(await p.scan()).toEqual(await p.scan()); expect(await p.app.vault.cachedRead(p.app.vault.getMarkdownFiles()[0]!)).toBe(before); });
  it('keeps source locations in stored report text', () => { expect(reportText(audit([{ path: 'a.md', text: '- [ ] A ⛔ gone' }]))).toContain('a.md:1'); });
+ it('guards reportText, saveProfile, saveReport, and openSource against invalid inputs', async () => {
+  expect(reportText(null as unknown as ReturnType<typeof audit>)).toBe('');
+  expect(reportText({ folder: '', files: Number.NaN, tasks: Number.NaN, complete: true, issues: [], skipped: [] })).toContain('0 files indexed; 0 tasks; 0 groups');
+  bindPro({ isPro: () => true, onChange: () => () => undefined } as never);
+  const p = make();
+  vi.spyOn(p, 'saveData').mockResolvedValue(undefined);
+  expect(await p.saveProfile(null as unknown as string, 'Projects')).toBe(false);
+  expect(await p.saveReport(null as unknown as string, null as unknown as ReturnType<typeof audit>)).toBe(false);
+  await expect(p.openSource(null as unknown as { path: string; line: number })).resolves.toBeUndefined();
+  await expect(p.openSource({ path: 'a.md', line: Number.NaN })).resolves.toBeUndefined();
+ });
+ it('normalizes Windows profile folders and drops whitespace-only profile names', () => {
+  expect(normalizeSettings({ profiles: [{ name: '   ', folder: 'a' }, { name: ' Work ', folder: 'Work\\Sub\\' }], reports: [] })).toEqual({
+   profiles: [{ name: 'Work', folder: 'Work/Sub' }],
+   reports: [],
+  });
+ });
+ it('survives throwing modal close during onunload and resets state', () => {
+  bindPro({ isPro: () => true, onChange: () => () => undefined } as never);
+  const p = make();
+  p.modal = { close: () => { throw new Error('boom'); } } as never;
+  p.openSnapshot('Snap', 'Body');
+  expect(() => p.onunload()).not.toThrow();
+  expect(p.modal).toBeNull();
+  expect(p.pro).toBeNull();
+  expect(isPro()).toBe(false);
+ });
 });
